@@ -1,0 +1,17 @@
+{
+  "hosting": {
+    "public": ".",
+    "ignore": [
+      "firebase.json",
+      "**/.*",
+      "**/node_modules/**",
+      "firebaserules.txt",
+      "firestore.indexes.json",
+      "turn-worker/**"
+    ]
+  },
+  "firestore": {
+    "rules": "firebaserules.txt",
+    "indexes": "firestore.indexes.json"
+  }
+}

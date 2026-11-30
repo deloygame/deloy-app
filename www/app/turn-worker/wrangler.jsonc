@@ -1,0 +1,21 @@
+{
+  "$schema": "https://raw.githubusercontent.com/cloudflare/workers-sdk/main/packages/wrangler/config-schema.json",
+  "name": "lawapp-turn-credentials",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-24",
+  "workers_dev": true,
+  "vars": {
+    "FIREBASE_API_KEY": "AIzaSyBUcxeXVk_mZrc4GvgTDb8a5rxvoY-bixE",
+    "ALLOWED_ORIGINS": "https://lawapp-sw.web.app,https://lawapp-sw.firebaseapp.com,http://localhost:5500,http://127.0.0.1:5500"
+  },
+  "ratelimits": [
+    {
+      "name": "TURN_RATE_LIMITER",
+      "namespace_id": "914527",
+      "simple": {
+        "limit": 20,
+        "period": 60
+      }
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "appId": "com.deloygroup.dlyapp",
+  "appName": "DeLoYApp",
+  "webDir": "www",
+  "bundledWebRuntime": false
+}

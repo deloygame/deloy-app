@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="az">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://www.gstatic.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https://www.gstatic.com https://*.googleapis.com https://*.firebaseio.com wss://*.firebaseio.com; object-src 'none'; base-uri 'none'; form-action 'self'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="#080e1c">
+<link rel="icon" type="image/svg+xml" href="deloy-messenger-icon.svg">
+<title>DeLoY Messenger — Admin</title>
+<link rel="stylesheet" href="admin.css">
+</head>
+<body>
+<div class="app">
+  <aside class="side">
+    <div class="brand"><span class="mark">D</span><div><b>DeLoY Messenger</b><small>Admin Panel</small></div></div>
+    <nav id="nav"></nav>
+    <div class="me"><div class="av" id="mav"></div><div class="grow"><b id="mname"></b><small>⚡ ADMIN</small></div></div>
+    <a class="back" href="app.html">← Tətbiqə qayıt</a>
+  </aside>
+  <main class="main">
+    <header class="top"><h1 id="ttl"></h1><span class="grow"></span><span class="live"><i></i>Canlı</span><button class="btn" id="refresh">Yenilə</button></header>
+    <section id="view"></section>
+  </main>
+</div>
+<aside class="drawer hidden" id="drawer" aria-label="İstifadəçi kartı"></aside>
+<div class="scrim hidden" id="scrim"></div>
+<script type="module" src="admin.js"></script>
+</body>
+</html>

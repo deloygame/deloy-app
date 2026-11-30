@@ -1,0 +1,632 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- helpers ----------
+    function authed() { return request.auth != null; }
+    // verified e-mail required for everything except the registration writes (users/usernames/keys)
+    function signedIn() { return authed() && request.auth.token.email_verified == true; }
+    function uid() { return request.auth.uid; }
+    function meDoc() { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data; }
+    function active() { return signedIn() && meDoc().get('banned', false) != true; }
+    function role() { return meDoc().get('role', 'student'); }
+    function isAdmin() { return signedIn() && role() == 'admin'; }
+    function isStaff() { return signedIn() && role() in ['admin', 'teacher']; }
+    function now() { return request.time; }
+
+    // Strict word filter (server side). A safety net: the client filter is more detailed.
+    function clean(s) {
+      return !s.lower().matches('.*(fuck|shit|bitch|asshole|sikim|siktir|sikik|orospu|qəhbə|amcıq|amciq|peysər|piç|göt|пизд|ебан|ебат|ебал|ебуч|бляд|бля|сука|сучк|мудак|мудил|гандон|залуп|пидор|пидар|хуй|хуя|хую|хуе|хуев|хуяр).*');
+    }
+    function blocked(a, b) { // true if user a has blocked user b
+      return exists(/databases/$(database)/documents/blocks/$(a + '__' + b));
+    }
+    function validImageData(value) {
+      return value is string && value.size() <= 78000
+        && value.matches('^data:image/jpeg;base64,[A-Za-z0-9+/]+={0,2}$');
+    }
+    function validImages(data) {
+      return !data.keys().hasAny(['images'])
+        || (data.images is list && data.images.size() > 1 && data.images.size() <= 6 && data.img == ''
+          && validImageData(data.images[0])
+          && (data.images.size() < 2 || validImageData(data.images[1]))
+          && (data.images.size() < 3 || validImageData(data.images[2]))
+          && (data.images.size() < 4 || validImageData(data.images[3]))
+          && (data.images.size() < 5 || validImageData(data.images[4]))
+          && (data.images.size() < 6 || validImageData(data.images[5])));
+    }
+    function validPollOption(option) {
+      return option is map && option.keys().hasOnly(['id', 'text']) && option.keys().hasAll(['id', 'text'])
+        && option.id is string && option.id.matches('^o[0-5]$')
+        && option.text is string && option.text.size() > 0 && option.text.size() <= 80 && clean(option.text);
+    }
+    function validPoll(poll) {
+      return poll is map && poll.keys().hasOnly(['question', 'options', 'votes'])
+        && poll.keys().hasAll(['question', 'options', 'votes'])
+        && poll.question is string && poll.question.size() >= 3 && poll.question.size() <= 120 && clean(poll.question)
+        && poll.options is list && poll.options.size() >= 2 && poll.options.size() <= 6
+        && validPollOption(poll.options[0]) && validPollOption(poll.options[1])
+        && (poll.options.size() < 3 || validPollOption(poll.options[2]))
+        && (poll.options.size() < 4 || validPollOption(poll.options[3]))
+        && (poll.options.size() < 5 || validPollOption(poll.options[4]))
+        && (poll.options.size() < 6 || validPollOption(poll.options[5]))
+        && poll.votes is map && poll.votes.keys().size() == 0;
+    }
+    function pollContainsOption(poll, optionId) {
+      return (poll.options.size() > 0 && poll.options[0].id == optionId)
+        || (poll.options.size() > 1 && poll.options[1].id == optionId)
+        || (poll.options.size() > 2 && poll.options[2].id == optionId)
+        || (poll.options.size() > 3 && poll.options[3].id == optionId)
+        || (poll.options.size() > 4 && poll.options[4].id == optionId)
+        || (poll.options.size() > 5 && poll.options[5].id == optionId);
+    }
+    function validTag(tag) {
+      return tag is string && tag.matches('^[\\p{L}\\p{N}_]{2,30}$');
+    }
+    function validTags(data) {
+      return data.tags is list && data.tags.size() <= 5
+        && data.tags.toSet().size() == data.tags.size()
+        && (data.tags.size() < 1 || validTag(data.tags[0]))
+        && (data.tags.size() < 2 || validTag(data.tags[1]))
+        && (data.tags.size() < 3 || validTag(data.tags[2]))
+        && (data.tags.size() < 4 || validTag(data.tags[3]))
+        && (data.tags.size() < 5 || validTag(data.tags[4]));
+    }
+    function validPostContent(data) {
+      return data.keys().hasAll(['uid', 'name', 'username', 'cls', 'scope', 'img', 'text', 'tags', 'likedBy', 'createdAt'])
+        && data.uid is string && exists(/databases/$(database)/documents/users/$(data.uid))
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 40
+        && data.username is string && data.username.matches('^[a-z0-9_]{4,20}$')
+        && data.cls is string && data.cls.size() <= 20
+        && data.scope in ['school', 'class', 'news']
+        && (data.scope != 'class' || data.cls == get(/databases/$(database)/documents/users/$(data.uid)).data.get('schoolClass', ''))
+        && data.img is string && (data.img == '' || validImageData(data.img))
+        && validImages(data)
+        && data.text is string && data.text.size() <= 500 && clean(data.text)
+        && validTags(data)
+        && data.likedBy is list && data.likedBy.size() == 0
+        && (!data.keys().hasAny(['poll']) || validPoll(data.poll))
+        && (data.text.size() > 0 || data.img.size() > 0 || data.keys().hasAny(['images']) || data.keys().hasAny(['poll']));
+    }
+    function validPollVote(data) {
+      return resource.data.get('poll', null) is map && request.resource.data.poll is map
+        && request.resource.data.poll.diff(resource.data.poll).affectedKeys().hasOnly(['votes'])
+        && request.resource.data.poll.question == resource.data.poll.question
+        && request.resource.data.poll.options == resource.data.poll.options
+        && resource.data.poll.votes is map && request.resource.data.poll.votes is map
+        && !resource.data.poll.votes.keys().hasAny([uid()])
+        && request.resource.data.poll.votes.diff(resource.data.poll.votes).addedKeys().hasOnly([uid()])
+        && request.resource.data.poll.votes.diff(resource.data.poll.votes).changedKeys().size() == 0
+        && request.resource.data.poll.votes.diff(resource.data.poll.votes).removedKeys().size() == 0
+        && request.resource.data.poll.votes.keys().size() == resource.data.poll.votes.keys().size() + 1;
+    }
+
+    // ---------- users ----------
+    match /users/{id} {
+      allow get: if signedIn();
+      allow list: if isAdmin();
+      allow create: if authed() && id == uid()
+        && request.resource.data.keys().hasOnly(['name', 'username', 'sector', 'schoolClass', 'photoURL', 'bio', 'rulesV', 'pub', 'createdAt'])
+        && request.resource.data.keys().hasAll(['name', 'username', 'createdAt'])
+        && request.resource.data.name is string && request.resource.data.name.size() >= 2 && request.resource.data.name.size() <= 40
+        && request.resource.data.username.matches('^[a-z0-9_]{4,20}$')
+        && request.resource.data.get('sector', 'az') in ['az', 'ru']
+        && (request.resource.data.get('schoolClass', '') == '' || request.resource.data.schoolClass.matches('^(1[01]|[1-9])-[A-ZƏÇŞĞÜÖİ]$'))
+        && request.resource.data.get('bio', '').size() <= 140
+        && request.resource.data.get('photoURL', '').size() <= 25000
+        && (request.resource.data.get('photoURL', '') == '' || request.resource.data.photoURL.matches('^data:image/jpeg;base64,.*'))
+        && request.resource.data.createdAt == now()
+        && clean(request.resource.data.name) && clean(request.resource.data.username) && clean(request.resource.data.get('bio', ''))
+        && getAfter(/databases/$(database)/documents/usernames/$(request.resource.data.username)).data.uid == uid();
+
+      allow update: if signedIn() && (
+        // the owner edits own profile
+        ( id == uid() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'username', 'bio', 'photoURL', 'showOnline', 'askOpen', 'rulesV', 'pub', 'country'])
+          && request.resource.data.name.size() >= 2 && request.resource.data.name.size() <= 40 && clean(request.resource.data.name)
+          && request.resource.data.get('bio', '').size() <= 140 && clean(request.resource.data.get('bio', ''))
+          && request.resource.data.get('photoURL', '').size() <= 25000
+          && (request.resource.data.get('photoURL', '') == '' || request.resource.data.photoURL.matches('^data:image/jpeg;base64,.*'))
+          && (request.resource.data.get('pub', '') == resource.data.get('pub', '') || resource.data.get('pub', '') == '')
+          && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['country'])
+            || (request.resource.data.country is string
+              && (request.resource.data.country == '' || request.resource.data.country in [
+                'AZ', 'TR', 'RU', 'KZ', 'UZ', 'GE', 'BY', 'KG', 'IN', 'BR',
+                'ID', 'US', 'MX', 'PH', 'NG', 'PK', 'BD', 'VN', 'GB', 'DE',
+                'FR', 'IT', 'ES', 'PL', 'NL', 'UA', 'RO', 'SE', 'CH', 'PT',
+                'SA', 'AE', 'EG', 'IQ', 'MA', 'DZ', 'CO', 'AR', 'PE', 'CL',
+                'JP', 'KR', 'TH', 'MY', 'TW', 'AU', 'CA', 'ZA', 'IL', 'SG'
+              ])))
+          && (request.resource.data.username == resource.data.username
+              || (request.resource.data.username.matches('^[a-z0-9_]{4,20}$') && clean(request.resource.data.username)
+                  && getAfter(/databases/$(database)/documents/usernames/$(request.resource.data.username)).data.uid == uid())) )
+        // admin: roles, verification, class, ban
+        || ( isAdmin() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['verified', 'role', 'schoolClass', 'banned'])
+          && request.resource.data.get('role', 'student') in ['student', 'teacher', 'monitor', 'admin'] )
+        // teacher: only ban/unban, never an admin
+        || ( isStaff() && resource.data.get('role', 'student') != 'admin' && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['banned']) )
+      );
+    }
+
+    match /usernames/{name} {
+      allow get: if signedIn();
+      allow list: if signedIn() && request.query.limit <= 12;
+      allow create: if authed() && name.matches('^[a-z0-9_]{4,20}$') && clean(name)
+        && request.resource.data.keys().hasOnly(['uid', 'n']) && request.resource.data.uid == uid()
+        && request.resource.data.n is string && request.resource.data.n.size() <= 40;
+      // keeps the lower-case name used by people-search up to date; the owner can also release the name
+      allow update: if signedIn() && resource.data.uid == uid() && request.resource.data.uid == uid()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['n']);
+      allow delete: if authed() && resource.data.uid == uid();
+    }
+
+    // Private account data: only the owner and admins can read it.
+    match /private/{id} {
+      allow read: if signedIn() && (id == uid() || isAdmin());
+      allow create: if authed() && id == uid() && request.resource.data.keys().hasOnly(['email', 'phone', 'consentV', 'consentAt', 'createdAt', 'lastLoginAt', 'ua', 'tz', 'lang', 'birthDate'])
+        && request.resource.data.email == request.auth.token.email.lower() && request.resource.data.get('consentV', 1) in [1, 2]
+        && (!request.resource.data.keys().hasAny(['birthDate']) || (request.resource.data.get('consentV', 1) == 2 && request.resource.data.birthDate is timestamp && request.resource.data.birthDate <= now()))
+        && request.resource.data.get('phone', '').matches('^(\\+[0-9]{9,15})?$')
+        && request.resource.data.get('ua', '').size() <= 250 && request.resource.data.get('tz', '').size() <= 60 && request.resource.data.get('lang', '').size() <= 20;
+      allow update: if authed() && id == uid() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['email', 'phone', 'lastLoginAt', 'ua', 'tz', 'lang'])
+        && request.resource.data.email == request.auth.token.email.lower()
+        && request.resource.data.get('phone', '').matches('^(\\+[0-9]{9,15})?$')
+        && request.resource.data.get('ua', '').size() <= 250 && request.resource.data.get('tz', '').size() <= 60 && request.resource.data.get('lang', '').size() <= 20;
+    }
+
+    // who wrote to whom and when (metadata only, no content). Written by the sender with every private message; only admins read it.
+    match /activity/{id} {
+      allow read: if isAdmin();
+      allow create: if active() && request.resource.data.keys().hasOnly(['from', 'to', 'type', 'at'])
+        && request.resource.data.from == uid() && request.resource.data.to != uid()
+        && request.resource.data.type in ['text', 'voice', 'image', 'video', 'doc', 'music', 'checklist', 'date', 'article']
+        && request.resource.data.at == now();
+    }
+
+    // every action an admin takes in the panel (append-only)
+    match /adminLog/{id} {
+      allow read: if isAdmin();
+      allow create: if isAdmin() && request.resource.data.keys().hasOnly(['admin', 'adminName', 'action', 'target', 'targetName', 'detail', 'at'])
+        && request.resource.data.admin == uid() && request.resource.data.at == now() && request.resource.data.get('detail', '').size() <= 300;
+    }
+
+    // Username lookup is public; e-mail index reads are restricted to the account owner.
+    match /logins/{id} {
+      allow get: if id.matches('^u_[a-z0-9_]{4,20}$')
+        || signedIn() && resource.data.uid == uid();
+      allow list: if false;
+      allow create, update: if authed() && request.resource.data.uid == uid() && (resource == null || resource.data.uid == uid())
+        && (
+          (id.matches('^u_[a-z0-9_]{4,20}$') && request.resource.data.keys().hasOnly(['uid', 'un', 's', 'iv', 'ct'])
+            && id == 'u_' + request.resource.data.un && request.resource.data.ct.size() < 1000
+            && getAfter(/databases/$(database)/documents/users/$(uid())).data.username == request.resource.data.un)
+          || (id.matches('^e_.+$') && request.resource.data.keys().hasOnly(['uid'])
+            && request.auth.token.email != null && id == 'e_' + request.auth.token.email.lower())
+        );
+      allow delete: if authed() && resource.data.uid == uid();
+    }
+
+    // wrapped (password-encrypted) private key: only the owner can touch it
+    match /keys/{id} {
+      allow read: if authed() && id == uid();
+      allow write: if authed() && id == uid()
+        && request.resource.data.keys().hasOnly(['salt', 'iv', 'wrapped'])
+        && request.resource.data.wrapped is string && request.resource.data.wrapped.size() < 2000;
+    }
+
+    // ---------- social graph ----------
+    match /follows/{id} {
+      allow read: if signedIn();
+      allow create: if active() && request.resource.data.keys().hasOnly(['follower', 'target', 'createdAt'])
+        && request.resource.data.follower == uid() && request.resource.data.target != uid()
+        && id == uid() + '__' + request.resource.data.target
+        && request.resource.data.createdAt == now()
+        && !blocked(request.resource.data.target, uid());
+      allow delete: if signedIn() && resource.data.follower == uid();
+    }
+
+    // blocking: private to the blocker
+    match /blocks/{id} {
+      allow read: if signedIn() && resource.data.owner == uid();
+      allow create: if active() && request.resource.data.keys().hasOnly(['owner', 'target', 'createdAt'])
+        && request.resource.data.owner == uid() && request.resource.data.target != uid()
+        && id == uid() + '__' + request.resource.data.target && request.resource.data.createdAt == now();
+      allow delete: if signedIn() && resource.data.owner == uid();
+    }
+
+    match /notifs/{id} {
+      allow read: if signedIn() && resource.data.to == uid();
+      allow create: if active() && request.resource.data.from == uid() && request.resource.data.to != uid()
+        && request.resource.data.keys().hasOnly(['to', 'from', 'fromName', 'type', 'snippet', 'read', 'createdAt', 'postId', 'cid'])
+        && request.resource.data.read == false && request.resource.data.createdAt == now()
+        && request.resource.data.get('snippet', '').size() <= 80
+        && !blocked(request.resource.data.to, uid())
+        && request.resource.data.type in ['like', 'comment', 'reply', 'follow']
+        && (
+          // the server verifies that the action really happened
+          (request.resource.data.type == 'follow'
+            && exists(/databases/$(database)/documents/follows/$(uid() + '__' + request.resource.data.to)))
+          || (request.resource.data.type == 'like'
+            && get(/databases/$(database)/documents/posts/$(request.resource.data.postId)).data.uid == request.resource.data.to
+            && uid() in get(/databases/$(database)/documents/posts/$(request.resource.data.postId)).data.likedBy)
+          || (request.resource.data.type in ['comment', 'reply']
+            && get(/databases/$(database)/documents/comments/$(request.resource.data.cid)).data.uid == uid()
+            && get(/databases/$(database)/documents/comments/$(request.resource.data.cid)).data.pid == request.resource.data.postId)
+        );
+      allow update: if signedIn() && resource.data.to == uid() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']);
+      allow delete: if signedIn() && resource.data.to == uid();
+    }
+
+    // ---------- posts, comments, hashtags ----------
+    function canSeeScope(scope, cls) {
+      return scope in ['school', 'news'] || (scope == 'class' && (meDoc().get('schoolClass', '') == cls || isStaff()));
+    }
+    function isModOf(x) { return isStaff() || (role() == 'monitor' && x.scope == 'class' && x.cls == meDoc().get('schoolClass', '')); }
+
+    match /posts/{id} {
+      allow read: if (resource.data.scope == 'school' && resource.data.get('approved', false) == true)
+        || signedIn() && (isAdmin() || resource.data.scope != 'school' && canSeeScope(resource.data.scope, resource.data.get('cls', '')));
+      allow create: if active() && isAdmin()
+        && request.resource.data.keys().hasOnly(['uid', 'name', 'username', 'cls', 'scope', 'img', 'images', 'text', 'tags', 'poll', 'pin', 'likedBy', 'approved', 'createdAt'])
+        && request.resource.data.approved == true
+        && validPostContent(request.resource.data)
+        && request.resource.data.createdAt == now();
+      // likes: a person can only add or remove their OWN like
+      allow update: if active() && (
+        (isAdmin() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['approved'])
+          && request.resource.data.approved is bool)
+        || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likedBy'])
+          && request.resource.data.likedBy.toSet().difference(resource.data.likedBy.toSet()).hasOnly([uid()])
+          && resource.data.likedBy.toSet().difference(request.resource.data.likedBy.toSet()).hasOnly([uid()])
+          && !blocked(resource.data.uid, uid()))
+        || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['poll'])
+          && validPollVote(request.resource.data)
+          && pollContainsOption(resource.data.poll, request.resource.data.poll.votes[uid()])
+          && !blocked(resource.data.uid, uid()))
+      );
+      allow delete: if signedIn() && (resource.data.uid == uid() || isModOf(resource.data));
+    }
+
+    match /postSubmissions/{id} {
+      allow get, list: if active() && (isAdmin() || resource.data.uid == uid());
+      allow create: if active()
+        && request.resource.data.keys().hasOnly(['uid', 'name', 'username', 'cls', 'scope', 'img', 'images', 'text', 'tags', 'poll', 'status', 'createdAt'])
+        && validPostContent(request.resource.data)
+        && request.resource.data.uid == uid()
+        && request.resource.data.name == meDoc().name
+        && request.resource.data.username == meDoc().username
+        && request.resource.data.scope == 'school'
+        && request.resource.data.cls == ''
+        && request.resource.data.status == 'pending'
+        && request.resource.data.createdAt == now();
+      allow update: if active() && isAdmin() && resource.data.status == 'pending'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'moderatedBy', 'moderatedAt'])
+        && request.resource.data.status in ['approved', 'rejected']
+        && request.resource.data.moderatedBy == uid()
+        && request.resource.data.moderatedAt == now();
+    }
+
+    match /commentSubmissions/{id} {
+      allow get, list: if active() && (isAdmin() || resource.data.uid == uid());
+      allow create: if active()
+        && request.resource.data.keys().hasOnly(['pid', 'scope', 'cls', 'uid', 'name', 'username', 'text', 'createdAt', 'parent', 'rname', 'status'])
+        && request.resource.data.uid == uid()
+        && request.resource.data.name == meDoc().name && request.resource.data.username == meDoc().username
+        && request.resource.data.scope == 'school' && request.resource.data.cls == ''
+        && request.resource.data.text is string && request.resource.data.text.size() > 0
+        && request.resource.data.text.size() <= 300 && clean(request.resource.data.text)
+        && request.resource.data.status == 'pending' && request.resource.data.createdAt == now()
+        && get(/databases/$(database)/documents/posts/$(request.resource.data.pid)).data.scope == request.resource.data.scope
+        && get(/databases/$(database)/documents/posts/$(request.resource.data.pid)).data.get('approved', false) == true
+        && !blocked(get(/databases/$(database)/documents/posts/$(request.resource.data.pid)).data.uid, uid())
+        && (!request.resource.data.keys().hasAny(['parent'])
+          || (request.resource.data.parent is string
+            && get(/databases/$(database)/documents/comments/$(request.resource.data.parent)).data.pid == request.resource.data.pid
+            && get(/databases/$(database)/documents/comments/$(request.resource.data.parent)).data.get('approved', false) == true
+            && request.resource.data.get('rname', '') == get(/databases/$(database)/documents/comments/$(request.resource.data.parent)).data.name));
+      allow update: if active() && isAdmin() && resource.data.status == 'pending'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'moderatedBy', 'moderatedAt'])
+        && request.resource.data.status in ['approved', 'rejected']
+        && request.resource.data.moderatedBy == uid()
+        && request.resource.data.moderatedAt == now();
+    }
+
+    match /comments/{id} {
+      allow read: if (resource.data.scope == 'school'
+          && resource.data.get('approved', false) == true
+          && resource.data.get('public', false) == true
+          && get(/databases/$(database)/documents/posts/$(resource.data.pid)).data.get('approved', false) == true)
+        || signedIn() && (isAdmin() || resource.data.scope != 'school' && canSeeScope(resource.data.scope, resource.data.get('cls', '')));
+      allow create: if active() && isAdmin()
+        && request.resource.data.keys().hasOnly(['pid', 'scope', 'cls', 'uid', 'name', 'username', 'text', 'createdAt', 'parent', 'rname', 'public', 'approved'])
+        && request.resource.data.approved == true && request.resource.data.public == true
+        && exists(/databases/$(database)/documents/commentSubmissions/$(id))
+        && get(/databases/$(database)/documents/commentSubmissions/$(id)).data.status == 'pending'
+        && getAfter(/databases/$(database)/documents/commentSubmissions/$(id)).data.status == 'approved'
+        && request.resource.data.pid == get(/databases/$(database)/documents/commentSubmissions/$(id)).data.pid
+        && request.resource.data.scope == get(/databases/$(database)/documents/commentSubmissions/$(id)).data.scope
+        && request.resource.data.uid == get(/databases/$(database)/documents/commentSubmissions/$(id)).data.uid
+        && request.resource.data.name == get(/databases/$(database)/documents/commentSubmissions/$(id)).data.name
+        && request.resource.data.username == get(/databases/$(database)/documents/commentSubmissions/$(id)).data.username
+        && request.resource.data.text == get(/databases/$(database)/documents/commentSubmissions/$(id)).data.text
+        && request.resource.data.get('cls', '') == get(/databases/$(database)/documents/commentSubmissions/$(id)).data.get('cls', '')
+        && request.resource.data.get('parent', '') == get(/databases/$(database)/documents/commentSubmissions/$(id)).data.get('parent', '')
+        && request.resource.data.get('rname', '') == get(/databases/$(database)/documents/commentSubmissions/$(id)).data.get('rname', '')
+        && request.resource.data.createdAt == get(/databases/$(database)/documents/commentSubmissions/$(id)).data.createdAt;
+      allow update: if active() && isAdmin()
+        && !resource.data.keys().hasAny(['approved'])
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['approved', 'public'])
+        && request.resource.data.approved is bool && request.resource.data.public == true;
+      allow delete: if signedIn() && (resource.data.uid == uid() || isModOf(resource.data));
+    }
+
+    match /tags/{t} {
+      allow read: if signedIn();
+      allow create: if active() && t.matches('^[\\p{L}\\p{N}_]{2,30}$') && request.resource.data.keys().hasOnly(['count', 'last']) && request.resource.data.count == 1;
+      allow update: if active() && request.resource.data.keys().hasOnly(['count', 'last']) && request.resource.data.count == resource.data.count + 1;
+    }
+
+    // ---------- stories (24 h) ----------
+    match /storySubmissions/{id} {
+      allow get, list: if active() && (isAdmin() || resource.data.uid == uid());
+      allow create: if active()
+        && request.resource.data.keys().hasOnly(['uid', 'name', 'username', 'img', 'cap', 'status', 'createdAt'])
+        && request.resource.data.uid == uid()
+        && request.resource.data.name == meDoc().name && request.resource.data.username == meDoc().username
+        && validImageData(request.resource.data.img)
+        && request.resource.data.cap is string && request.resource.data.cap.size() <= 120 && clean(request.resource.data.cap)
+        && request.resource.data.status == 'pending'
+        && request.resource.data.createdAt == now();
+      allow update: if active() && isAdmin() && resource.data.status == 'pending'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'moderatedBy', 'moderatedAt'])
+        && request.resource.data.status in ['approved', 'rejected']
+        && request.resource.data.moderatedBy == uid()
+        && request.resource.data.moderatedAt == now();
+    }
+
+    match /stories/{id} {
+      allow read: if signedIn();
+      allow create: if active() && isAdmin()
+        && request.resource.data.keys().hasOnly(['uid', 'name', 'username', 'img', 'cap', 'createdAt', 'exp'])
+        && request.resource.data.uid is string && exists(/databases/$(database)/documents/users/$(request.resource.data.uid))
+        && request.resource.data.name is string && request.resource.data.name.size() >= 2 && request.resource.data.name.size() <= 40
+        && request.resource.data.username is string && request.resource.data.username.matches('^[a-z0-9_]{4,20}$')
+        && validImageData(request.resource.data.img)
+        && request.resource.data.cap is string && request.resource.data.cap.size() <= 120 && clean(request.resource.data.cap)
+        && request.resource.data.createdAt == now()
+        && request.resource.data.exp > now() && request.resource.data.exp <= now() + duration.value(25, 'h');
+      allow delete: if signedIn() && (resource.data.uid == uid() || isStaff());
+    }
+
+    // ---------- anonymous questions ----------
+    match /asks/{id} {
+      allow read: if signedIn() && (resource.data.to == uid() || resource.data.answered == true || isAdmin());
+      allow create: if active() && request.resource.data.keys().hasOnly(['to', 'text', 'createdAt', 'answered', 'answer'])
+        && request.resource.data.text.size() >= 3 && request.resource.data.text.size() <= 200 && clean(request.resource.data.text)
+        && request.resource.data.answered == false && request.resource.data.answer == '' && request.resource.data.createdAt == now()
+        && get(/databases/$(database)/documents/users/$(request.resource.data.to)).data.get('askOpen', true) != false
+        && !blocked(request.resource.data.to, uid())
+        // the (hidden) author record must be written in the same batch and belong to the sender
+        && getAfter(/databases/$(database)/documents/askAuthors/$(id)).data.uid == uid();
+      allow update: if signedIn() && resource.data.to == uid()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['answer', 'answered', 'answeredAt'])
+        && request.resource.data.answer.size() <= 300 && clean(request.resource.data.answer);
+      allow delete: if signedIn() && (resource.data.to == uid() || isStaff());
+    }
+    match /askAuthors/{id} {
+      allow read: if isAdmin();
+      allow create: if active() && request.resource.data.keys().hasOnly(['uid', 'to', 'createdAt']) && request.resource.data.uid == uid() && request.resource.data.createdAt == now();
+      allow delete: if isAdmin();
+    }
+
+    // ---------- reports ----------
+    match /reports/{id} {
+      allow read, delete: if isAdmin();
+      allow create: if signedIn() && request.resource.data.reporter == uid()
+        && request.resource.data.keys().hasOnly(['reporter', 'reporterName', 'target', 'targetName', 'targetUsername', 'reason', 'kind', 'refId', 'msgText', 'createdAt'])
+        && request.resource.data.reason.size() <= 300 && request.resource.data.get('msgText', '').size() <= 300
+        && request.resource.data.createdAt == now();
+    }
+
+    // ---------- chat ----------
+    // room ids: general | az_sector | ru_sector | class_9-A | dm_<uidA>_<uidB> (uids sorted)
+    function parts(room) { return room.split('_'); }
+    function isDm(room) { return room.matches('^dm_[^_]+_[^_]+$'); }
+    function isGrp(room) { return room.matches('^grp_[^_]+$'); }
+    function isSav(room) { return room.matches('^sav_[^_]+$'); }
+    function dmPeer(room) { return parts(room)[1] == uid() ? parts(room)[2] : parts(room)[1]; }
+    function roomOk(room) {
+      return room == 'general'
+        || (room == 'az_sector' && (meDoc().get('sector', '') == 'az' || isAdmin()))
+        || (room == 'ru_sector' && (meDoc().get('sector', '') == 'ru' || isAdmin()))
+        || (room.matches('^class_.+$') && (room == 'class_' + meDoc().get('schoolClass', '') || isStaff()))
+        || (isDm(room) && uid() in parts(room) && parts(room)[1] < parts(room)[2])
+        || (isGrp(room) && uid() in get(/databases/$(database)/documents/groups/$(parts(room)[1])).data.members)
+        || (isSav(room) && room == 'sav_' + uid());
+    }
+    function hasGroupKeyAfter(gid, ver) {
+      return existsAfter(/databases/$(database)/documents/groupKeys/$(gid + '__' + uid() + '__' + string(ver)));
+    }
+
+    match /messages/{id} {
+      allow read: if signedIn() && roomOk(resource.data.room);
+      allow create: if active() && request.resource.data.uid == uid()
+        && request.resource.data.name == meDoc().name && request.resource.data.username == meDoc().username
+        && request.resource.data.createdAt == now() && roomOk(request.resource.data.room)
+        && (
+          // public rooms: plain text, filtered
+          (!isDm(request.resource.data.room) && !isGrp(request.resource.data.room) && !isSav(request.resource.data.room)
+            && request.resource.data.keys().hasOnly(['room', 'uid', 'name', 'username', 'text', 'reply', 'createdAt'])
+            && request.resource.data.text.size() > 0 && request.resource.data.text.size() <= 1000 && clean(request.resource.data.text))
+          // groups: ciphertext with the key version (membership was checked by roomOk)
+          || (isGrp(request.resource.data.room)
+            && request.resource.data.keys().hasOnly(['room', 'uid', 'name', 'username', 'iv', 'ct', 'kv', 'createdAt'])
+            && request.resource.data.ct.size() <= 900000 && request.resource.data.kv is int
+            && get(/databases/$(database)/documents/groups/$(parts(request.resource.data.room)[1])).data.needRotate != true)
+          // saved messages: ciphertext in a chat with yourself
+          || (isSav(request.resource.data.room)
+            && request.resource.data.keys().hasOnly(['room', 'uid', 'name', 'username', 'iv', 'ct', 'createdAt'])
+            && request.resource.data.ct.size() <= 900000)
+          // private chats: ONLY ciphertext, and not if the other person blocked me
+          || (isDm(request.resource.data.room)
+            && request.resource.data.keys().hasOnly(['room', 'uid', 'name', 'username', 'iv', 'ct', 'createdAt'])
+            && request.resource.data.ct.size() <= 900000
+            && !blocked(dmPeer(request.resource.data.room), uid()))
+        );
+      allow delete: if signedIn() && (resource.data.uid == uid() || isAdmin());
+    }
+
+    match /dialogs/{id} {
+      allow read: if signedIn() && resource.data.owner == uid();
+      allow create, update: if active() && request.resource.data.keys().hasOnly(['owner', 'peer', 'at', 'from', 'iv', 'ct'])
+        && request.resource.data.from == uid() && uid() in [request.resource.data.owner, request.resource.data.peer]
+        && id == request.resource.data.owner + '__' + request.resource.data.peer
+        && request.resource.data.at == now() && request.resource.data.ct.size() <= 8000
+         && !blocked(request.resource.data.peer, request.resource.data.owner) && !blocked(request.resource.data.owner, request.resource.data.peer);
+      allow delete: if signedIn() && resource.data.owner == uid();
+    }
+
+    // calls: signaling is ciphertext; the document itself is call metadata (who, when, how long)
+    match /calls/{id} {
+      allow read: if signedIn() && (resource.data.from == uid() || resource.data.to == uid() || isAdmin());
+      allow create: if active() && request.resource.data.keys().hasOnly(['from', 'to', 'video', 'state', 'createdAt', 'offer'])
+        && request.resource.data.from == uid() && request.resource.data.to != uid() && request.resource.data.state == 'ringing'
+        && request.resource.data.createdAt == now() && request.resource.data.offer.ct.size() < 20000 && !blocked(request.resource.data.to, uid());
+      allow update: if signedIn() && (resource.data.from == uid() || resource.data.to == uid())
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['answer', 'state', 'startedAt', 'endedAt'])
+        && request.resource.data.state in ['ringing', 'active', 'ended', 'declined', 'missed', 'busy'];
+      match /ice/{iid} {
+        function parent() { return get(/databases/$(database)/documents/calls/$(id)).data; }
+        allow read: if signedIn() && (parent().from == uid() || parent().to == uid());
+        allow create: if signedIn() && (parent().from == uid() || parent().to == uid()) && request.resource.data.from == uid()
+          && request.resource.data.keys().hasOnly(['from', 'iv', 'ct']) && request.resource.data.ct.size() < 4000;
+      }
+    }
+
+    // groups: the document is readable by members only; the shared key is stored wrapped per member (groupKeys)
+    match /groups/{gid} {
+      allow read: if signedIn() && uid() in resource.data.members;
+      allow create: if active() && request.resource.data.keys().hasOnly(['name', 'desc', 'photoURL', 'owner', 'admins', 'members', 'keyVer', 'needRotate', 'createdAt'])
+        && request.resource.data.owner == uid() && request.resource.data.admins == [uid()] && uid() in request.resource.data.members && request.resource.data.members.size() <= 60
+        && request.resource.data.name is string && request.resource.data.name.size() >= 1 && request.resource.data.name.size() <= 40
+        && request.resource.data.desc.size() <= 200 && request.resource.data.photoURL.size() <= 25000
+        && request.resource.data.keyVer == 1 && request.resource.data.needRotate == false && request.resource.data.createdAt == now()
+        && clean(request.resource.data.name) && clean(request.resource.data.desc);
+      allow update: if signedIn() && (
+        ( uid() in resource.data.admins && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'desc', 'photoURL', 'members', 'admins', 'keyVer', 'needRotate'])
+          && request.resource.data.members.size() <= 60 && request.resource.data.name.size() >= 1 && request.resource.data.name.size() <= 40 && request.resource.data.desc.size() <= 200
+          && request.resource.data.photoURL.size() <= 25000 && clean(request.resource.data.name) && clean(request.resource.data.desc)
+          && (
+            (request.resource.data.members == resource.data.members
+              && request.resource.data.keyVer == resource.data.keyVer
+              && request.resource.data.needRotate == resource.data.needRotate)
+            || (resource.data.members.toSet().difference(request.resource.data.members.toSet()).size()
+                  + request.resource.data.members.toSet().difference(resource.data.members.toSet()).size() > 0
+              && request.resource.data.keyVer == resource.data.keyVer + 1
+              && request.resource.data.needRotate == false
+              && hasGroupKeyAfter(gid, request.resource.data.keyVer))
+            || (request.resource.data.members == resource.data.members
+              && resource.data.needRotate == true
+              && request.resource.data.keyVer == resource.data.keyVer + 1
+              && request.resource.data.needRotate == false
+              && hasGroupKeyAfter(gid, request.resource.data.keyVer))
+          ))
+        // a member may leave (and flag that the key must be renewed)
+        || ( uid() in resource.data.members && !(uid() in request.resource.data.members) && request.resource.data.members.size() == resource.data.members.size() - 1
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['members', 'admins', 'needRotate']) && request.resource.data.needRotate == true )
+      );
+      allow delete: if signedIn() && resource.data.owner == uid();
+    }
+    match /groupKeys/{id} {
+      allow read: if signedIn() && resource.data.uid == uid();
+      allow create: if active() && request.resource.data.keys().hasOnly(['gid', 'uid', 'ver', 'from', 'iv', 'ct']) && request.resource.data.from == uid()
+        && id == request.resource.data.gid + '__' + request.resource.data.uid + '__' + string(request.resource.data.ver) && request.resource.data.ct.size() < 2000
+        && uid() in getAfter(/databases/$(database)/documents/groups/$(request.resource.data.gid)).data.admins
+        && request.resource.data.uid in getAfter(/databases/$(database)/documents/groups/$(request.resource.data.gid)).data.members;
+    }
+
+    // phone -> account lookup, only for people who switched "findable by phone" on (the number is NOT verified)
+    match /phones/{p} {
+      allow get: if signedIn();
+      allow list: if false;
+      allow create, update: if active() && p.matches('^\\+[0-9]{9,15}$') && request.resource.data.keys().hasOnly(['uid']) && request.resource.data.uid == uid()
+        && get(/databases/$(database)/documents/private/$(uid())).data.get('phone', '') == p && (resource == null || resource.data.uid == uid());
+      allow delete: if signedIn() && resource.data.uid == uid();
+    }
+
+    // emoji reactions under a message (encrypted in private chats and groups)
+    match /reactions/{id} {
+      allow read: if signedIn() && roomOk(resource.data.room);
+      allow create, update: if active() && request.resource.data.keys().hasOnly(['mid', 'room', 'uid', 'e', 'iv', 'ct', 'kv', 'at'])
+        && request.resource.data.uid == uid() && id == request.resource.data.mid + '__' + uid() && request.resource.data.at == now()
+        && roomOk(request.resource.data.room)
+        && get(/databases/$(database)/documents/messages/$(request.resource.data.mid)).data.room == request.resource.data.room
+        && request.resource.data.get('e', '').size() <= 12 && request.resource.data.get('ct', '').size() <= 400;
+      allow delete: if signedIn() && resource.data.uid == uid();
+    }
+
+    match /checklistTicks/{id} {
+      allow read: if signedIn() && roomOk(resource.data.room)
+        && get(/databases/$(database)/documents/messages/$(resource.data.mid)).data.room == resource.data.room;
+      allow create: if active()
+        && request.resource.data.keys().hasOnly(['room', 'mid', 'item', 'uid', 'at'])
+        && request.resource.data.room is string
+        && request.resource.data.mid is string
+        && request.resource.data.item is int
+        && request.resource.data.item >= 0 && request.resource.data.item < 20
+        && request.resource.data.uid == uid()
+        && request.resource.data.at == now()
+        && id == request.resource.data.mid + '__' + uid() + '__' + string(request.resource.data.item)
+        && roomOk(request.resource.data.room)
+        && get(/databases/$(database)/documents/messages/$(request.resource.data.mid)).data.room == request.resource.data.room;
+      allow delete: if signedIn() && resource.data.uid == uid() && roomOk(resource.data.room);
+    }
+
+    // pinned / archived / muted chats: private to the owner, synced between devices
+match /prefs/{id} {
+  allow read: if signedIn() && id == uid();
+
+  allow create, update: if active()
+    && id == uid()
+    && request.resource.data.keys().hasOnly([
+      'pinned', 'archived', 'muted', 'locale', 'feedTopics'
+    ])
+    && (!request.resource.data.keys().hasAny(['pinned'])
+      || (request.resource.data.pinned is list
+        && request.resource.data.pinned.size() <= 10))
+    && (!request.resource.data.keys().hasAny(['archived'])
+      || (request.resource.data.archived is list
+        && request.resource.data.archived.size() <= 300))
+    && (!request.resource.data.keys().hasAny(['muted'])
+      || (request.resource.data.muted is list
+        && request.resource.data.muted.size() <= 300))
+    && (!request.resource.data.keys().hasAny(['locale'])
+      || (request.resource.data.locale is string
+        && request.resource.data.locale.matches('^[a-z]{2,3}(-[A-Z]{2,4})?$')))
+    && (!request.resource.data.keys().hasAny(['feedTopics'])
+      || (request.resource.data.feedTopics is list
+        && request.resource.data.feedTopics.size() <= 13
+        && request.resource.data.feedTopics.toSet().hasOnly([
+          'technology', 'music', 'games', 'humor', 'movies', 'sports',
+          'science', 'travel', 'food', 'style', 'business', 'art', 'news'
+        ])));
+}
+
+    match /presence/{id} {
+      allow read: if signedIn();
+      allow write: if signedIn() && id == uid() && request.resource.data.keys().hasOnly(['at']) && request.resource.data.at == now();
+    }
+
+    match /reads/{id} {
+      allow read: if signedIn() && (resource == null || uid() in parts(resource.data.room));
+      allow write: if signedIn() && request.resource.data.uid == uid() && id == request.resource.data.room + '__' + uid()
+        && request.resource.data.keys().hasOnly(['room', 'uid', 'at']) && request.resource.data.at == now();
+    }
+
+    match /typing/{id} {
+      allow read: if signedIn();
+      allow create, update: if signedIn() && request.resource.data.uid == uid() && id == request.resource.data.room + '__' + uid()
+        && request.resource.data.keys().hasOnly(['room', 'uid', 'name', 'at']) && request.resource.data.at == now();
+      allow delete: if signedIn() && resource.data.uid == uid();
+    }
+  }
+}
